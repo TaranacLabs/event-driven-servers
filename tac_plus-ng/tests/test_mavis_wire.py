@@ -959,13 +959,13 @@ class ExternalHeld(ExternalRequests):
 
     PASS = ("PASS", "")
 
-    def start(self, childs, module="", backend_lines=BACKEND, **kw):
+    def start(self, childs, module="", backend_lines=BACKEND, name="", **kw):
         backend = self.scratch_file("held.py", HELD_BACKEND)
         self.dir = os.path.dirname(backend)
         self.requests = self.scratch_file("requests.log", "")
         self.d = self.start_daemon(f"""
 	mavis module = tee {{ path in = "{self.requests}" }}
-	mavis module = external {{
+	mavis module {name} = external {{
 		childs min = {childs}
 		childs max = {childs}
 		{module}
@@ -1119,6 +1119,91 @@ class ExternalBacklogTimeout(ExternalRequests):
 
     def start(self, childs, timeout=TIMEOUT, **kw):
         ExternalHeld.start(self, childs, module=f"backlog timeout = {timeout}", **kw)
+
+    def abandon(self, held, gone, *seen):
+        """While a child holds a login of user held, a client sends a login of user gone and leaves."""
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(self.login, held)
+            self.wait_requests(*seen, held)
+            self.leave(gone, *seen, held)
+            self.release(held)
+            self.assertEqual(first.result(), self.PASS)
+
+    def lines(self):
+        return [m for m in (self.LINE.search(msg.rstrip(b"\n\0")) for msg in list(self.log.messages)) if m]
+
+    def wait_line(self, n, timeout):
+        """Wait until there are n counter lines; all of them."""
+        deadline = time.monotonic() + timeout
+        while len(self.lines()) < n:
+            self.assertLess(time.monotonic(), deadline, f"no counter line {n} within {timeout} s: {self.lines()}")
+            time.sleep(0.05)
+        return self.lines()
+
+    def hup_worker(self):
+        """SIGHUP to the idle worker: it drops the MAVIS modules and exits."""
+        (worker,) = self.d.workers()
+        os.kill(worker, signal.SIGHUP)
+        deadline = time.monotonic() + 10
+        while detect.alive(worker):
+            self.assertLess(time.monotonic(), deadline, "the worker did not exit")
+            time.sleep(0.05)
+        self.d.baseline.forget(worker)
+        # the children of the backend end with it
+        self.forget_children()
+
+    # the line format that log readers parse
+    LINE = re.compile(rb"MAVIS external backlog: seq=(\d+) expired auth=(\d+) info=(\d+); "
+                      rb"abandoned auth=(\d+) info=(\d+); module=(.*)$")
+    NAME = "backlog-" + "x" * 72
+
+    @needs_syslog
+    @unittest.skipUnless(LINUX, "TCP sockets and the worker from /proc")
+    def test_counter_line(self):
+        """One line about 10 s after the first change, with the totals of the module; no line while nothing
+        changes; a last line when the worker exits after a change."""
+        if syslog_outside(self):
+            return
+        self.log = Syslog(self)
+        self.start(1, name=self.NAME)
+        changed = time.monotonic()
+        self.abandon("first", "gone")
+        with ThreadPoolExecutor(1) as pool:
+            second = pool.submit(self.login, "second")
+            self.wait_requests("first", "gone", "second")
+            with self.d.connect(timeout=20) as c:
+                self.queue(c, "late", "first", "gone", "second")
+                time.sleep(self.TIMEOUT + 0.5)
+                self.release("second", "late")
+                self.assertEqual(second.result(), self.PASS)
+                self.assertIsNone(c._peek(1))
+        (line,) = self.wait_line(1, 15)
+        self.assertGreater(time.monotonic() - changed, 9)
+        self.assertEqual(line.groups(), (b"1", b"1", b"0", b"1", b"0", self.NAME[:64].encode()))
+        self.assertLess(len(line.group(0)), 200)
+        # nothing changed: no line
+        time.sleep(11)
+        self.assertEqual(len(self.lines()), 1)
+        # a change, and the worker exits before the 10 s: the last line comes at once
+        self.abandon("third", "gone2", "first", "gone", "second", "late")
+        changed = time.monotonic()
+        self.hup_worker()
+        lines = self.wait_line(2, 5)
+        self.assertLess(time.monotonic() - changed, 9)
+        self.assertEqual(lines[1].groups()[:5], (b"2", b"1", b"0", b"2", b"0"))
+
+    @needs_syslog
+    @unittest.skipUnless(LINUX, "TCP sockets and the worker from /proc")
+    def test_no_counter_line_without_timeout(self):
+        """Without "backlog timeout" the module counts nothing and logs no line."""
+        if syslog_outside(self):
+            return
+        self.log = Syslog(self)
+        self.start(1, timeout=0)
+        self.abandon("first", "gone")
+        self.hup_worker()
+        time.sleep(1)
+        self.assertEqual(self.lines(), [])
 
     def queue(self, c, user, *seen):
         """Send a PAP login of user on connection c; wait until its request reached the module after seen."""

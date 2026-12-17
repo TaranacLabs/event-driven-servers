@@ -779,6 +779,14 @@ cache expire FTP = 0</screen>
               goes before the waiting requests, so a request waits in the backlog only once.</para>
               <para>Set it below the timeout of the clients, minus the time of the lookups of one request. Shorter
               values drop requests of short bursts that would otherwise be answered in time.</para>
+              <para>With a <literal>backlog timeout</literal>, the module counts the requests that expired and the
+              requests whose client left while they waited (abandoned), each for <literal>info</literal> (TACTYPE
+              INFO) and <literal>auth</literal> (every other request). Ten seconds after a count changed, and when
+              the module ends after a change, it logs the totals since the process started:</para>
+              <screen xml:space="preserve">MAVIS external backlog: seq=1 expired auth=0 info=36; abandoned auth=1 info=8; module=1</screen>
+              <para><literal>seq</literal> numbers the lines of the process. <literal>module</literal> is the name of
+              the module (<literal>mavis module</literal> <emphasis>Name</emphasis> <literal>= external</literal>),
+              else the number the parser gave it, up to 64 bytes.</para>
             </listitem>
             <listitem>
               <para>
