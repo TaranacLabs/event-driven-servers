@@ -26,6 +26,9 @@ set all_graphs {
             '= number
           }
           {line
+            'backlog 'timeout '= seconds
+          }
+          {line
             'setenv name '= value
           }
           {line

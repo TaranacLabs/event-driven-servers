@@ -157,6 +157,16 @@ static void mavis_uncache_user(tac_session *session)
     }
 }
 
+// the request waited longer than "backlog timeout" and the client has likely given up: no reply, and the session
+// ends, but the connection stays open for the other sessions of a single-connection client
+static void mavis_expired(tac_session *session, av_ctx *avc)
+{
+    report(session, LOG_DEBUG, DEBUG_MAVIS_FLAG, "MAVIS backlog timeout for %s, no reply", session->username.txt);
+    session->mavis_pending = 0;
+    av_free(avc);
+    cleanup_session(session, 0);
+}
+
 static void mavis_switch(tac_session *session, av_ctx *avc, int result)
 {
     if (!session->user_is_session_specific)
@@ -203,6 +213,9 @@ static void mavis_switch(tac_session *session, av_ctx *avc, int result)
 	}
 	av_free(avc);
 	session->mavis_data->mavisfn(session);
+	break;
+    case MAVIS_EXPIRED:
+	mavis_expired(session, avc);
 	break;
     case MAVIS_DEFERRED:
 	session->mavis_pending = 1;
@@ -739,6 +752,7 @@ static void mavis_ctx_switch(struct context *ctx, av_ctx *avc, int result)
 	ctx->mavis_data->mavisfn(ctx);
 	break;
     case MAVIS_TIMEOUT:
+    case MAVIS_EXPIRED:	// a host lookup has no session to end: as a timeout
 	// report(session, LOG_INFO_MAVIS, ~0, "auth_mavis: giving up (%s)", session->username);
 	io_sched_pop(ctx->io, ctx);
 	ctx->mavis_pending = 0;
@@ -1017,6 +1031,9 @@ static void mavis_dacl_switch(tac_session *session, av_ctx *avc, int result)
 	session->mavis_pending = 0;
 	av_free(avc);
 	session->mavis_data->mavisfn(session);
+	break;
+    case MAVIS_EXPIRED:
+	mavis_expired(session, avc);
 	break;
     case MAVIS_DEFERRED:
 	session->mavis_pending = 1;

@@ -785,6 +785,22 @@ cache expire FTP = 0</screen>
               (defaults: 4, 20).</para>
             </listitem>
             <listitem>
+              <para><literal>backlog timeout =</literal>
+              <emphasis>Seconds</emphasis></para>
+              <para>When all child processes are busy, a request waits in the backlog of the module. A request that
+              waited longer than <emphasis>Seconds</emphasis> when a child process becomes free goes to no child
+              process: its client has likely given up already, and a lookup for it would only delay the requests
+              behind it. <emphasis>tac_plus-ng</emphasis> sends no reply for such a request and ends its session, but
+              keeps the connection open. Other applications take it as a failed lookup. A request that a child
+              process has taken does not expire. Without an event loop (<emphasis>mavisd</emphasis>,
+              <emphasis>mavistest</emphasis>), the module passes one request at a time to a child process and has no
+              backlog: the directive has no effect there.</para>
+              <para><emphasis>Seconds</emphasis> can have up to three decimals, e.g. <literal>4</literal> or
+              <literal>1.5</literal>. The default, <literal>0</literal>, lets a request wait without limit.</para>
+              <para>Set it below the timeout of the clients, minus the time of the lookups of one request. Shorter
+              values drop requests of short bursts that would otherwise be answered in time.</para>
+            </listitem>
+            <listitem>
               <para>
                 <literal>setenv</literal>
                 <emphasis>Variable</emphasis>

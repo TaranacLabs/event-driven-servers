@@ -19,7 +19,7 @@ from unittest import mock
 
 from tactest import (LINUX, DaemonTestCase, Stub, Syslog, detect, needs_loopback_net, needs_syslog, prefix,
                      syslog_outside, tacacs)
-from tactest.daemon import sanitizer_env, sanitizers
+from tactest.daemon import parse_only, sanitizer_env, sanitizers
 import test_mavis
 from test_mavis import BACKEND, PERMIT, worker_leaks
 
@@ -965,7 +965,7 @@ class ExternalHeld(ExternalRequests):
 
     PASS = ("PASS", "")
 
-    def start(self, childs, **kw):
+    def start(self, childs, module="", **kw):
         backend = self.scratch_file("held.py", HELD_BACKEND)
         self.dir = os.path.dirname(backend)
         self.requests = self.scratch_file("requests.log", "")
@@ -974,6 +974,7 @@ class ExternalHeld(ExternalRequests):
 	mavis module = external {{
 		childs min = {childs}
 		childs max = {childs}
+		{module}
 		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "{self.dir}"
 	}}
 """ + BACKEND + PERMIT, **kw)
@@ -1084,6 +1085,179 @@ class ExternalHeld(ExternalRequests):
             self.assertEqual((r.status_name, r.server_msg), ("ERROR", "Authentication backend failure."))
             self.assertEqual(first.result(), self.PASS)
             self.assertEqual(queued.result(), self.PASS)
+
+
+# a child of the external module that appends the user of each request to the file argv[1] when it reads the request,
+# and answers ACK argv[2] seconds later
+SLOW_BACKEND = r"""
+import sys, time
+lines = []
+for line in sys.stdin.buffer:
+    if line != b"=\n":
+        lines.append(line.rstrip(b"\n"))
+        continue
+    av = dict(l.split(b" ", 1) for l in lines)
+    lines = []
+    with open(sys.argv[1], "ab") as f:
+        f.write(av[b"4"] + b"\n")
+    time.sleep(float(sys.argv[2]))
+    av[b"6"] = b"ACK"
+    sys.stdout.buffer.write(b"".join(b"%s %s\n" % kv for kv in av.items()) + b"=0\n")
+    sys.stdout.buffer.flush()
+"""
+
+
+class ExternalBacklogTimeout(ExternalRequests):
+    """"backlog timeout": a request that waited longer when a child becomes free goes to no child and gets no reply.
+
+    The helpers of ExternalHeld, not its tests.
+    """
+
+    TIMEOUT = 1
+    PASS = ExternalHeld.PASS
+    release = ExternalHeld.release
+
+    def start(self, childs, timeout=TIMEOUT, **kw):
+        ExternalHeld.start(self, childs, module=f"backlog timeout = {timeout}", **kw)
+
+    def queue(self, c, user, *seen):
+        """Send a PAP login of user on connection c; wait until its request reached the module after seen."""
+        c.session().send(tacacs.Packet.authen_start(user=user, data="pw", authen_type=tacacs.AUTHEN_TYPE_PAP,
+                                                    version=tacacs.VERSION_ONE))
+        self.wait_requests(*seen, user)
+
+    @unittest.skipUnless(LINUX, "TCP queues and the worker from /proc")
+    def test_expired_requests_get_no_reply(self):
+        """Requests that waited longer than the timeout get no reply, and their connections stay open. A request that
+        a child holds longer than the timeout gets its reply, and so does a later session on a single connection
+        whose request expired. Clients that close the connection after their request expired do not upset the
+        worker."""
+        self.start(1)
+        workers = self.d.workers()
+        with ThreadPoolExecutor(1) as pool:
+            first = pool.submit(self.login, "first")
+            self.wait_requests("first")
+            with self.d.connect(timeout=20, single_connect=True) as sc, self.d.connect(timeout=20) as c:
+                self.queue(sc, "q1", "first")
+                self.queue(c, "q2", "first", "q1")
+                time.sleep(self.TIMEOUT + 0.5)
+                # a child that got q1 or q2 would answer it now
+                self.release("first", "q1", "q2", "sibling")
+                self.assertEqual(first.result(), self.PASS)
+                self.assertIsNone(sc._peek(2), "an expired request got a reply, or its connection closed")
+                self.assertIsNone(c._peek(0.5), "an expired request got a reply, or its connection closed")
+                self.assertEqual(sc.pap("sibling", "pw").status_name, "PASS")
+        self.release("last")
+        self.assertEqual(self.login("last"), self.PASS)
+        self.assertEqual(self.d.workers(), workers)
+
+    def test_zero_is_no_limit(self):
+        """With "backlog timeout = 0", the default, a request waits in the backlog for as long as it takes."""
+        self.start(1, timeout=0)
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.login, "first")
+            self.wait_requests("first")
+            queued = pool.submit(self.login, "queued")
+            self.wait_requests("first", "queued")
+            time.sleep(self.TIMEOUT + 0.5)
+            self.release("first", "queued")
+            self.assertEqual(first.result(), self.PASS)
+            self.assertEqual(queued.result(), self.PASS)
+
+    @unittest.skipUnless(LINUX, "TCP sockets and the worker from /proc")
+    def test_canceled_queued_request(self):
+        """A client leaves while its request waits in the backlog: the worker stays, and the next request is
+        answered."""
+        self.start(1)
+        workers = self.d.workers()
+        with ThreadPoolExecutor(2) as pool:
+            first = pool.submit(self.login, "first")
+            self.wait_requests("first")
+            self.leave("gone", "first")
+            queued = pool.submit(self.login, "queued")
+            self.wait_requests("first", "gone", "queued")
+            self.release("first", "queued")
+            self.assertEqual(first.result(), self.PASS)
+            self.assertEqual(queued.result(), self.PASS)
+        self.assertEqual(self.d.workers(), workers)
+
+    def test_burst(self):
+        """A burst that one child cannot answer within the timeout: each login is answered, or it expires without a
+        reply and without a lookup, and its connection stays open."""
+        seen = self.scratch_file("seen", "")
+        backend = self.scratch_file("slow.py", SLOW_BACKEND)
+        self.d = self.start_daemon(f"""
+	mavis module = external {{
+		childs min = 1
+		childs max = 1
+		backlog timeout = {self.TIMEOUT}
+		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "{seen}" "0.2"
+	}}
+""" + BACKEND + PERMIT)
+        users = [f"b{i}" for i in range(15)]
+        conns = [self.d.connect(timeout=20) for _ in users]
+        for c in conns:
+            self.addCleanup(c.close)
+
+        def login(c, user):
+            # without expiry, the last login would take 15 x 0.2 s
+            c.timeout = 5
+            c.sock.settimeout(5)
+            try:
+                r = c.pap(user, "pw")
+            except TimeoutError:
+                return None
+            return r.status_name
+
+        with ThreadPoolExecutor(len(users)) as pool:
+            results = dict(zip(users, pool.map(login, conns, users)))
+        answered = {u for u, r in results.items() if r is not None}
+        silent = {u for u, r in results.items() if r is None}
+        self.assertEqual({results[u] for u in answered}, {"PASS"})
+        self.assertEqual(len(answered) + len(silent), len(users))
+        self.assertTrue(answered and silent, results)
+        with open(seen) as f:
+            self.assertEqual(set(f.read().split()), answered, "an expired request reached a child")
+        for c, user in zip(conns, users):
+            if user in silent:
+                self.assertIsNone(c._peek(0.05), f"the connection of {user} closed")
+
+
+class BacklogTimeoutConfig(unittest.TestCase):
+    """The value of "backlog timeout"; external-mt has no backlog and no such directive."""
+
+    def parse(self, value, module="external"):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "backlog.cfg")
+            with open(path, "w") as f:
+                f.write(f"""id = spawnd {{ listen = {{ port = 4949 }} }}
+id = tac_plus-ng {{
+	mavis module = {module} {{
+		backlog timeout = {value}
+		exec = /bin/true "true"
+	}}
+}}
+""")
+            return parse_only(path)
+
+    def test_accepted(self):
+        for value in ("4", "1.5", "0", "0.001", "999999.999"):
+            with self.subTest(value=value):
+                code, out = self.parse(value)
+                self.assertEqual(code, 0, out)
+
+    def test_refused(self):
+        for value in ("-1", "1.", ".5", "1.2345", "1000000", "abc", "2s"):
+            with self.subTest(value=value):
+                code, out = self.parse(value)
+                self.assertGreater(code, 0, out)
+                self.assertIn("Expected seconds from 0 to 999999.999", out)
+
+    @unittest.skipUnless(HAVE_EXTERNAL_MT, "no libmavis_external-mt.so")
+    def test_external_mt(self):
+        code, out = self.parse("4", module="external-mt")
+        self.assertGreater(code, 0, out)
+        self.assertIn("backlog", out)
 
 
 @unittest.skipUnless(LINUX and "address" in sanitizers(), "LeakSanitizer needs an AddressSanitizer build on Linux")
