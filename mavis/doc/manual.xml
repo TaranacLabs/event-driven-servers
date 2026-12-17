@@ -774,6 +774,9 @@ cache expire FTP = 0</screen>
               backlog: the directive has no effect there.</para>
               <para><emphasis>Seconds</emphasis> can have up to three decimals, e.g. <literal>4</literal> or
               <literal>1.5</literal>. The default, <literal>0</literal>, lets a request wait without limit.</para>
+              <para>With a <literal>backlog timeout</literal>, a lookup that the application sends from the answer to
+              an earlier one (<emphasis>tac_plus-ng</emphasis> checks a PAP password after it got the user profile)
+              goes before the waiting requests, so a request waits in the backlog only once.</para>
               <para>Set it below the timeout of the clients, minus the time of the lookups of one request. Shorter
               values drop requests of short bursts that would otherwise be answered in time.</para>
             </listitem>
