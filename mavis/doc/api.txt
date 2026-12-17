@@ -93,6 +93,10 @@ mavis_send()/mavis_recv() return an integer, namely:
   will call callback(context) if there's a result available.
 - MAVIS_TIMEOUT
   The request did time out
+- MAVIS_EXPIRED
+  The request waited longer than "backlog timeout" in the backlog of a
+  module, and no backend got it. Send no reply: the client has likely
+  given up already.
 - MAVIS_IGNORE
   No results are yet available. In case of mavis_send(), this is fatal,
   but for mavis_recv() retrieving should be retried at a later time.

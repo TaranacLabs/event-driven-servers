@@ -51,7 +51,7 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
   struct context **cx;				\
   struct context_stat *cx_stat;			\
   int usage;					\
-  u_int counter;				\
+  u_long counter;				\
   rb_tree_t *backlog_fifo;			\
   rb_tree_t *backlog_app_ctx;			\
   rb_tree_t *outgoing;				\
@@ -68,7 +68,8 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
   char *home;					\
   int reapcur;					\
   time_t reaphist[REAPMAX];			\
-  time_t startup_time;
+  time_t startup_time;				\
+  long backlog_timeout;			/* ms, 0: none */
 
 #include "mavis.h"
 
@@ -107,18 +108,15 @@ static int fork_child(mavis_ctx *, int);
 struct query {
     mavis_ctx *mcx;
     av_ctx *ac;
-    time_t when;
+    struct timeval when;
     u_long counter;
     u_int serial_crc;
     int result;
 };
 
+// the order of arrival; not the time of arrival, which a step of the clock can turn back
 static int compare_fifo(const void *v1, const void *v2)
 {
-    if (((struct query *) v1)->when < ((struct query *) v2)->when)
-	return -1;
-    if (((struct query *) v1)->when > ((struct query *) v2)->when)
-	return +1;
     if (((struct query *) v1)->counter < ((struct query *) v2)->counter)
 	return -1;
     if (((struct query *) v1)->counter > ((struct query *) v2)->counter)
@@ -173,6 +171,39 @@ static void free_context(void *c)
 }
 
 static void write_to_child(struct context *, int);
+
+// "backlog timeout = Seconds": up to 3 decimals (4, 1.5, 0.25); 0 is no limit
+static long parse_backlog_timeout(struct sym *sym)
+{
+    const char *s = sym->buf;
+    long ms = 0;
+    int digits = 0;
+
+    for (; isdigit((int) *s) && digits < 6; s++, digits++)
+	ms = ms * 10 + (*s - '0');
+    ms *= 1000;
+    if (digits && *s == '.') {
+	long scale = 100;
+	int decimals = 0;
+	for (s++; isdigit((int) *s) && decimals < 3; s++, decimals++, scale /= 10)
+	    ms += (*s - '0') * scale;
+	if (!decimals)
+	    digits = 0;
+    }
+    if (!digits || *s)
+	parse_error(sym, "Expected seconds from 0 to 999999.999, but got \"%s\"", sym->buf);
+    sym_get(sym);
+    return ms;
+}
+
+// the request waited longer than "backlog timeout"; when the clock went back, it waited 0 ms
+static int backlog_expired(mavis_ctx *mcx, struct query *qp)
+{
+    if (!mcx->backlog_timeout)
+	return 0;
+    long long age = (long long) (io_now.tv_sec - qp->when.tv_sec) * 1000 + (io_now.tv_usec - qp->when.tv_usec) / 1000;
+    return age > mcx->backlog_timeout;
+}
 
 #define HAVE_mavis_init_in
 static int mavis_init_in(mavis_ctx *mcx)
@@ -259,6 +290,12 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 	case S_setenv:
 	    mavis_setenv_parse(sym, &mcx->setenv, &mcx->envcount);
 	    continue;
+	case S_backlog:
+	    sym_get(sym);
+	    parse(sym, S_timeout);
+	    parse(sym, S_equal);
+	    mcx->backlog_timeout = parse_backlog_timeout(sym);
+	    continue;
 	case S_exec:{
 		char buf[MAX_INPUT_LINE_LEN];
 		sym_get(sym);
@@ -307,7 +344,7 @@ static int mavis_parse_in(mavis_ctx *mcx, struct sym *sym)
 	    mavis_module_parse_action(mcx, sym);
 	    continue;
 	default:
-	    parse_error_expect(sym, S_script, S_userid, S_groupid, S_home, S_childs, S_setenv, S_exec, S_action, S_closebra, S_unknown);
+	    parse_error_expect(sym, S_script, S_userid, S_groupid, S_home, S_childs, S_setenv, S_backlog, S_exec, S_action, S_closebra, S_unknown);
 	}
     }
 }
@@ -554,6 +591,9 @@ static void read_from_child(struct context *ctx, int cur)
 		    // av_char_to_array() skips what is not a whole attribute line: such an answer is the request, refused
 		    int bad = av_wire_to_array(ans, ctx->b_in, (size_t) (t - ctx->b_in));
 		    int result = bad ? MAVIS_FINAL : atoi(++t);
+		    // only the module sets MAVIS_EXPIRED: from a child it is an unknown code
+		    if (result == MAVIS_EXPIRED)
+			result = -1;
 		    if (bad && av_get(ans, AV_A_SERIAL) && !strcmp(av_get(ans, AV_A_SERIAL), serial_old)) {
 			logmsg("%s: %lu: malformed answer", ctx->mcx->argv[0], (u_long) ctx->pid);
 			av_copy(ans, ctx->ac);
@@ -607,13 +647,19 @@ static void read_from_child(struct context *ctx, int cur)
 			    struct query *qp = RB_payload(rbn, struct query *);
 			    Debug((DEBUG_PROC, "%s:%d\n", __FILE__, __LINE__));
 			    RB_search_and_delete(mcx->backlog_app_ctx, qp);
-			    ctx->ac = qp->ac;
 			    RB_delete_but_keep_data(mcx->backlog_fifo, rbn);
 #ifdef DEBUG_RB
 			    fprintf(stderr, "EXT remove backlog_fifo %p\n", qp);
 #endif
-			    free(qp);
 			    mcx->backlog_cur--;
+			    // the client has likely given up: no child gets it, and the application sends no reply
+			    if (backlog_expired(mcx, qp)) {
+				qp->result = MAVIS_EXPIRED;
+				RB_insert(mcx->outgoing, qp);
+				continue;
+			    }
+			    ctx->ac = qp->ac;
+			    free(qp);
 			    mcx->usage++;
 			    mcx->cx_stat[ctx->index].counter++;
 			    mcx->cx_stat[ctx->index].counter_p++;
@@ -901,7 +947,7 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	*ac = NULL;
 
 	q->serial_crc = crc32_update(INITCRC32, (u_char *) serial, strlen(serial));
-	q->when = io_now.tv_sec;
+	q->when = io_now;
 	q->counter = mcx->counter++;
 
 	RB_insert(mcx->backlog_fifo, q);

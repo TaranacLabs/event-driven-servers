@@ -47,6 +47,7 @@
 
 /* Internal interface: */
 #define MAVIS_DOWN	16	/* pass request to lower module */
+#define MAVIS_EXPIRED	5	/* request waited too long in a module backlog, no backend got it: send no reply */
 
 /* Module configuration return codes: */
 #define MAVIS_CONF_OK	0	/* configuration succeeded */
