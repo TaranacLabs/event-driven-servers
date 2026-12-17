@@ -913,7 +913,8 @@ class ExternalThrottled(ExternalRequests):
 
 
 # a child of the external module that answers ACK to the request of user U when the file release-U or
-# release-all is in the directory argv[1]; it copies the memory map of the module's process to argv[1]/maps.
+# release-all is in the directory argv[1]; it copies the memory map of the module's process to argv[1]/maps, and
+# appends the user and the TACTYPE of each request it reads to argv[1]/order.
 # The first child that reads a request of a user "exit..." exits without an answer.
 HELD_BACKEND = r"""
 import os, sys, time
@@ -929,6 +930,8 @@ for line in sys.stdin.buffer:
     av = dict(l.split(b" ", 1) for l in lines)
     lines = []
     user = av[b"4"].decode()
+    with open(os.path.join(sys.argv[1], "order"), "a") as f:
+        f.write("%s %s\n" % (user, av.get(b"49", b"").decode()))
     if user.startswith("exit") and not os.path.exists(os.path.join(sys.argv[1], "exited-" + user)):
         open(os.path.join(sys.argv[1], "exited-" + user), "w").close()
         sys.exit(0)
@@ -965,7 +968,7 @@ class ExternalHeld(ExternalRequests):
 
     PASS = ("PASS", "")
 
-    def start(self, childs, module="", **kw):
+    def start(self, childs, module="", backend_lines=BACKEND, **kw):
         backend = self.scratch_file("held.py", HELD_BACKEND)
         self.dir = os.path.dirname(backend)
         self.requests = self.scratch_file("requests.log", "")
@@ -977,7 +980,7 @@ class ExternalHeld(ExternalRequests):
 		{module}
 		exec = "{sys.executable}" "{sys.executable}" "-u" "{backend}" "{self.dir}"
 	}}
-""" + BACKEND + PERMIT, **kw)
+""" + backend_lines + PERMIT, **kw)
         self.addCleanup(self.release, "all")
 
     def release(self, *users):
@@ -1116,6 +1119,12 @@ class ExternalBacklogTimeout(ExternalRequests):
     TIMEOUT = 1
     PASS = ExternalHeld.PASS
     release = ExternalHeld.release
+    read = ExternalHeld.read
+    # PAP: the user profile (INFO), then the password (AUTH) from the answer callback
+    PREFETCH = """
+	user backend = mavis
+	pap backend = mavis prefetch
+"""
 
     def start(self, childs, timeout=TIMEOUT, **kw):
         ExternalHeld.start(self, childs, module=f"backlog timeout = {timeout}", **kw)
@@ -1180,6 +1189,29 @@ class ExternalBacklogTimeout(ExternalRequests):
             self.assertEqual(first.result(), self.PASS)
             self.assertEqual(queued.result(), self.PASS)
         self.assertEqual(self.d.workers(), workers)
+
+    def follow_ups(self, timeout):
+        """Logins a, b and c with two lookups each, while one child holds the first: the order in which the child
+        reads the lookups."""
+        self.start(1, timeout=timeout, backend_lines=self.PREFETCH)
+        with ThreadPoolExecutor(3) as pool:
+            logins = [pool.submit(self.login, "a")]
+            self.wait_requests("a")
+            for user, seen in (("b", "a"), ("c", "a b")):
+                logins.append(pool.submit(self.login, user))
+                self.wait_requests(*seen.split(), user)
+            self.release("a", "b", "c")
+            self.assertEqual([f.result() for f in logins], [self.PASS] * 3)
+        return self.read("order").split("\n")[:-1]
+
+    def test_follow_up_first(self):
+        """A lookup sent from an answer callback (the password after the profile) goes before the waiting requests:
+        a login waits in the backlog once, not once per lookup."""
+        self.assertEqual(self.follow_ups(30), ["a INFO", "b INFO", "a AUTH", "b AUTH", "c INFO", "c AUTH"])
+
+    def test_follow_up_without_timeout(self):
+        """Without "backlog timeout", the backlog stays in the order of arrival."""
+        self.assertEqual(self.follow_ups(0), ["a INFO", "b INFO", "c INFO", "a AUTH", "b AUTH", "c AUTH"])
 
     def test_burst(self):
         """A burst that one child cannot answer within the timeout: each login is answered, or it expires without a

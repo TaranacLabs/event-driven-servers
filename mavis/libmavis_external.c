@@ -69,7 +69,8 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
   int reapcur;					\
   time_t reaphist[REAPMAX];			\
   time_t startup_time;				\
-  long backlog_timeout;			/* ms, 0: none */
+  long backlog_timeout;			/* ms, 0: none */ \
+  int in_answer;
 
 #include "mavis.h"
 
@@ -112,11 +113,14 @@ struct query {
     u_long counter;
     u_int serial_crc;
     int result;
+    int first;			// sent from an answer callback, with "backlog timeout": before the other requests
 };
 
 // the order of arrival; not the time of arrival, which a step of the clock can turn back
 static int compare_fifo(const void *v1, const void *v2)
 {
+    if (((struct query *) v1)->first != ((struct query *) v2)->first)
+	return ((struct query *) v1)->first ? -1 : +1;
     if (((struct query *) v1)->counter < ((struct query *) v2)->counter)
 	return -1;
     if (((struct query *) v1)->counter > ((struct query *) v2)->counter)
@@ -430,10 +434,13 @@ static void answer_outgoing(mavis_ctx *mcx, int cur __attribute__((unused)))
     rb_node_t *r;
 
     io_sched_drop(mcx->io, mcx);
+    int in_answer = mcx->in_answer;
+    mcx->in_answer = 1;
     while ((r = RB_first(mcx->outgoing))) {
 	struct query *q = RB_payload(r, struct query *);
 	((void (*)(void *)) q->ac->app_cb) (q->ac->app_ctx);
     }
+    mcx->in_answer = in_answer;
 }
 
 // no child takes the request: a backend error, sent from the event loop as child_died() can run in mavis_send_in()
@@ -984,6 +991,10 @@ static int mavis_send_in(mavis_ctx *mcx, av_ctx **ac)
 	q->serial_crc = crc32_update(INITCRC32, (u_char *) serial, strlen(serial));
 	q->when = io_now;
 	q->counter = mcx->counter++;
+	// the next lookup for a request that an answer just went to (PAP after the user profile): its client has waited
+	// in the backlog once already, and another wait could exceed the timeout of the client. tac_plus-ng sends at most
+	// one per answer.
+	q->first = mcx->in_answer && mcx->backlog_timeout;
 
 	RB_insert(mcx->backlog_fifo, q);
 #ifdef DEBUG_RB
