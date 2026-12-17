@@ -70,7 +70,15 @@ static const char rcsid[] __attribute__((used)) = "$Id$";
   time_t reaphist[REAPMAX];			\
   time_t startup_time;				\
   long backlog_timeout;			/* ms, 0: none */ \
-  int in_answer;
+  int in_answer;				\
+  struct backlog_counters {			\
+    mavis_ctx *mcx;				\
+    u_long expired[2];			/* [0]: auth, [1]: info */ \
+    u_long abandoned[2];			\
+    u_long seq;				/* lines logged */ \
+    int armed;					\
+    int changed;				\
+  } backlog_counters;
 
 #include "mavis.h"
 
@@ -207,6 +215,46 @@ static int backlog_expired(mavis_ctx *mcx, struct query *qp)
 	return 0;
     long long age = (long long) (io_now.tv_sec - qp->when.tv_sec) * 1000 + (io_now.tv_usec - qp->when.tv_usec) / 1000;
     return age > mcx->backlog_timeout;
+}
+
+// 0: auth (every request but TACTYPE INFO), 1: info
+static int backlog_type(av_ctx *ac)
+{
+    char *t = av_get(ac, AV_A_TACTYPE);
+    return (t && !strcmp(t, AV_V_TACTYPE_INFO)) ? 1 : 0;
+}
+
+// the totals since the module started; seq numbers the lines, so a reader can tell a new process from a known one
+static void backlog_log(mavis_ctx *mcx)
+{
+    struct backlog_counters *b = &mcx->backlog_counters;
+    b->seq++;
+    b->changed = 0;
+    logmsg("MAVIS external backlog: seq=%lu expired auth=%lu info=%lu; abandoned auth=%lu info=%lu; module=%.64s",
+	   b->seq, b->expired[0], b->expired[1], b->abandoned[0], b->abandoned[1],
+	   mcx->identity_source_name ? mcx->identity_source_name : mcx->identifier);
+}
+
+// keyed on the counters, not on mcx: answer_outgoing() drops the timers of mcx
+static void backlog_log_timer(struct backlog_counters *b, int cur __attribute__((unused)))
+{
+    io_sched_drop(b->mcx->io, b);
+    b->armed = 0;
+    if (b->changed)
+	backlog_log(b->mcx);
+}
+
+// one line 10 s after the first change, then no more until the next change
+static void backlog_count(mavis_ctx *mcx, u_long *counter)
+{
+    struct backlog_counters *b = &mcx->backlog_counters;
+    (*counter)++;
+    b->changed = 1;
+    if (!b->armed && mcx->io_context_parent) {
+	b->armed = 1;
+	b->mcx = mcx;
+	io_sched_add(mcx->io, b, (void *) backlog_log_timer, 10, 0);
+    }
 }
 
 #define HAVE_mavis_init_in
@@ -358,6 +406,11 @@ static void drain_stderr(struct context *);
 #define HAVE_mavis_drop_in
 static void mavis_drop_in(mavis_ctx *mcx)
 {
+    if (mcx->backlog_counters.armed)
+	io_sched_drop(mcx->io, &mcx->backlog_counters);
+    if (mcx->backlog_counters.changed)
+	backlog_log(mcx);
+
     // no event loop reads the stderr pipes any more: log what is in them (an exec error) while argv[0] is set
     for (int i = 0; i < mcx->child_max; i++)
 	if (mcx->cx[i])
@@ -682,6 +735,7 @@ static void read_from_child(struct context *ctx, int cur)
 			    mcx->backlog_cur--;
 			    // the client has likely given up: no child gets it, and the application sends no reply
 			    if (backlog_expired(mcx, qp)) {
+				backlog_count(mcx, &mcx->backlog_counters.expired[backlog_type(qp->ac)]);
 				qp->result = MAVIS_EXPIRED;
 				RB_insert(mcx->outgoing, qp);
 				continue;
@@ -1067,6 +1121,9 @@ static int mavis_cancel_in(mavis_ctx *mcx, void *app_ctx)
 
     if ((r = RB_search(mcx->backlog_app_ctx, &q))) {
 	struct query *qp = RB_payload(r, struct query *);
+	// a client that gave up while its request waited; the type before backlog_fifo frees the query
+	if (mcx->backlog_timeout)
+	    backlog_count(mcx, &mcx->backlog_counters.abandoned[backlog_type(qp->ac)]);
 	mcx->backlog_cur--;
 	RB_delete(mcx->backlog_app_ctx, r);
 	// backlog_fifo frees the query, so it goes last
